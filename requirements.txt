@@ -1,0 +1,17 @@
+# Core runtime dependencies for OR-PPO V9 (local CPU/CUDA and Kaggle)
+# Recommended Python: 3.12+
+# For NVIDIA GPU acceleration, install the matching CUDA PyTorch build first from https://pytorch.org
+
+torch>=2.1
+numpy>=1.26
+scipy>=1.11
+scikit-learn>=1.9.1  # Exact match for models/gp_spot/gp_spot_tau_v9.joblib is ==1.9.1
+pandas>=2.1
+gymnasium>=1.0
+numba>=0.60
+openpyxl>=3.1
+joblib>=1.3
+matplotlib>=3.8
+
+# Testing / verification
+pytest>=8.0
