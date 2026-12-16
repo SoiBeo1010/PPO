@@ -1,4 +1,9 @@
-# Python / caches / Numba JIT caches
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python / Numba JIT / pytest caches
 __pycache__/
 *.py[cod]
 *.nbc
@@ -6,16 +11,36 @@ __pycache__/
 .pytest_cache/
 *.tmp
 *.lock
-.venv/
 
-# Large datasets, trained models, experiment outputs & historical archives
-# (Package these separately for Kaggle via `python tools/run/export_kaggle_bundle.py`)
+# Large datasets, trained models, experiment outputs & checkpoints
+# (Package separately for Kaggle via `python tools/run/export_kaggle_bundle.py`)
 data_raw/
 data_processed/
 models/
 results/
-_docs_and_archive/
+*.pt
+*.pth
+*.joblib
+*.zip
+*.tar.gz
+*.log
 
-# Legacy paths
-audit/run_logs/
+# Historical docs, backups & non-code archive folders (never pushed to code repo)
+_docs_and_archive/
+archive/
+audit/
+backup_gp_8features/
+checks/
+Claude outputs/
+docs/
+Paper/
+Result report/
+update/
 PPO_after_v8_p02/
+
+# IDE, notebooks & OS files
+.vscode/
+.idea/
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db
