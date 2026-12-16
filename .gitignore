@@ -1,0 +1,21 @@
+# Python / caches / Numba JIT caches
+__pycache__/
+*.py[cod]
+*.nbc
+*.nbi
+.pytest_cache/
+*.tmp
+*.lock
+.venv/
+
+# Large datasets, trained models, experiment outputs & historical archives
+# (Package these separately for Kaggle via `python tools/run/export_kaggle_bundle.py`)
+data_raw/
+data_processed/
+models/
+results/
+_docs_and_archive/
+
+# Legacy paths
+audit/run_logs/
+PPO_after_v8_p02/

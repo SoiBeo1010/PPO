@@ -1,0 +1,1 @@
+{"status": "PASS", "scope": "engineering only, forced kNN fixtures, no performance claim", "scenario": "MC_val_I3_R00_W1_K0000", "week_decisions": 26, "candidates": 2, "E_seconds": 2.980756200005999, "chosen": 8, "ppo": 8, "quality_test": false}

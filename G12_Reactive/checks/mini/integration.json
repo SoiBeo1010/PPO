@@ -1,0 +1,1 @@
+{"status": "PASS", "elapsed": 283.39208289999806, "seed": 0, "untrained": true, "ref_count": 160, "n_cal": 24, "tau": 2.834770546071082, "dev": "MC_val_I3_R01_W1_K0000", "methods": ["A", "B", "F", "E"]}
