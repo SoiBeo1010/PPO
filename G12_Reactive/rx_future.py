@@ -10,7 +10,7 @@ import numpy as np
 from scipy.special import ndtri_exp, log_ndtr
 
 from ot_ppo import config
-from ot_ppo.env.schedule_state import WeekCase, CaseType, CaseStatus
+from ot_ppo.env.schedule_state import WeekCase, CaseType, CaseStatus, ScheduleState
 from ot_ppo.env.plan_options import arrival_of
 from ot_ppo.env.plan_des import PlanDES
 from ot_ppo.inputs.ne_runtime import load_ne_runtime
@@ -63,27 +63,99 @@ def new_arrivals(t, end, rng):
                            float(clean), orig_arrival_abs_hr=float(at))
 
 
-def clone(env):
-    # Avoid copying MappingProxyType, bank and large model weights. Predictor.compute
-    # only updates logging/timing on the top-level instance in the required mode.
+def clone(env, *, for_future=False, for_branch=False):
+    # Fast structural clone of PlanOREnv / ReactiveEnv: avoids slow copy.deepcopy of
+    # immutable spaces, static tables, PlanContext internals, and completed cases while
+    # preserving 100% isolation of all mutable episode state.
     p = env.predictor
     if p is not None and (p.log_enabled or p.mode != 'pwait' or p.row_engine is not None):
         raise ValueError('Use pwait with logging and row GP off')
-    memo = {id(x): x for x in (env.static, env.loader, env.scenario)}
-    if env.provider is not None:
-        memo[id(env.provider)] = None
+    _copy = copy.copy
+    e = _copy(env)
+    e.provider = None
+    e._predict_result = None
+    e._skip_terminal_obs = False
     if p is not None:
-        proxy = copy.copy(p)
+        proxy = _copy(p)
         proxy.last_timing_ms = {}
         proxy.log_rows = []
-        memo[id(p)] = proxy
-    if env._predict_result is not None:
-        memo[id(env._predict_result)] = None
-    return copy.deepcopy(env, memo)
+        e.predictor = proxy
+
+    old_sched = env.schedule
+    new_sched = ScheduleState()
+    new_sched.legacy_reserves = old_sched.legacy_reserves
+    new_sched.or_days = dict(old_sched.or_days)
+    case_map = {}
+    new_cases = {}
+    skip_done = for_future or for_branch
+    for cid, c in old_sched.cases.items():
+        if skip_done and (c.status == CaseStatus.COMPLETED or c.status == CaseStatus.CANCELLED):
+            new_cases[cid] = c
+            case_map[id(c)] = c
+        else:
+            cc = _copy(c)
+            if cc.cancel_detail is not None:
+                cc.cancel_detail = dict(cc.cancel_detail)
+            new_cases[cid] = cc
+            case_map[id(c)] = cc
+    new_sched.cases = new_cases
+    e.schedule = new_sched
+
+    def _dup_case(c):
+        if c is None:
+            return None
+        hit = case_map.get(id(c))
+        if hit is not None:
+            return hit
+        cc = _copy(c)
+        if cc.cancel_detail is not None:
+            cc.cancel_detail = dict(cc.cancel_detail)
+        case_map[id(c)] = cc
+        return cc
+
+    e.pending_queue = [_dup_case(c) for c in env.pending_queue]
+    e.capacity_waiting = [_dup_case(c) for c in env.capacity_waiting]
+    e.current_ne = _dup_case(env.current_ne)
+    e.orig = env.orig if for_branch else {cid: _copy(c) for cid, c in env.orig.items()}
+    e.public_breakdowns = set(env.public_breakdowns)
+    e._breakdown_day_done = set(env._breakdown_day_done)
+    e.list_ne = set(env.list_ne)
+    e.list_br = set(env.list_br)
+    e.list_c = set(env.list_c)
+    e.c_log = dict(env.c_log) if env.c_log else {}
+    e.capacity_shortfalls = [dict(x) for x in env.capacity_shortfalls] if env.capacity_shortfalls else []
+    e.actual_history = dict(env.actual_history) if env.actual_history else {}
+    e._carry = list(env._carry)
+    e._rejected = set(env._rejected) if env._rejected else set()
+    e.ne_moved = dict(env.ne_moved) if env.ne_moved else {}
+    e.k_counts = list(env.k_counts)
+    e.current_plans = list(env.current_plans)
+
+    if env._ctx is not None:
+        ctx = _copy(env._ctx)
+        ctx.schedule = new_sched
+        ctx.orig = e.orig
+        ctx.public = e.public_breakdowns
+        e._ctx = ctx
+
+    old_des = env.des
+    if for_future or old_des is None:
+        e.des = None
+    else:
+        des = _copy(old_des)
+        des.schedule = new_sched
+        des.public_breakdowns = e._public_on
+        des.heap = list(old_des.heap)
+        des.ne_events = list(old_des.ne_events)
+        des.running = {cid: _dup_case(c) for cid, c in old_des.running.items()}
+        des._pending_ne = set(old_des._pending_ne)
+        des.late_ne = [_dup_case(c) for c in old_des.late_ne]
+        e.des = des
+    return e
 
 
 def future(env, key):
-    e = clone(env)
+    e = clone(env, for_future=True)
     t, end = e.t_now, e.t0 + 168.
     rng_ne, rng_bd, rng_d = [np.random.default_rng(x) for x in
                              np.random.SeedSequence(key).spawn(3)]

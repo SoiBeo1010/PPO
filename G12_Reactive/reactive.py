@@ -1,8 +1,13 @@
 """Command-line runner. Start from the root of the repository containing PlanOREnv."""
 import os,sys
 from pathlib import Path
-sys.path.insert(0,os.getcwd())
-os.environ.update(OPENBLAS_NUM_THREADS='1',OMP_NUM_THREADS='1')
+HERE=Path(__file__).resolve().parent
+if os.getcwd() not in sys.path:
+    sys.path.insert(0,os.getcwd())
+if str(HERE) not in sys.path:
+    sys.path.insert(0,str(HERE))
+os.environ.update(OPENBLAS_NUM_THREADS='1',OMP_NUM_THREADS='1',MKL_NUM_THREADS='1')
+from concurrent.futures import ProcessPoolExecutor,as_completed
 import torch
 torch.set_num_threads(4)
 import numpy as np
@@ -10,6 +15,7 @@ from ot_ppo import config
 from ot_ppo.ppo.v9_run import load_inputs
 from ot_ppo.ppo.agent import PPOAgent
 from ot_ppo.ppo.config_ppo import PPOConfig
+from ot_ppo.ppo.progress import ProgressBar,format_duration,suppress_noisy_warnings
 from ot_ppo.inputs.static_params import StaticParams
 from ot_ppo.predict import Predictor
 from ot_ppo.scenario.providers import FileScenarioProvider
@@ -31,7 +37,7 @@ from ot_ppo.env.schedule_state import CaseStatus,CaseType
 from ot_ppo.env.plan_options import arrival_of
 from rx_future import breakdown_rate
 
-HERE=Path(__file__).resolve().parent
+suppress_noisy_warnings()
 BANK=config.SCENARIO_BANK_V9_DIR
 
 def native(v):
@@ -166,32 +172,166 @@ class ReactiveEnv(PlanOREnv):
         ne.rx_retry = 'event'
         return super()._wait_for_next_event(ne)
 
+    def _observation(self):
+        if self.terminated and getattr(self, '_skip_terminal_obs', False):
+            return None
+        return super()._observation()
+
 
 def split_summary(records):
     return [dict(scenario=w['stats']['scenario'],method=w['stats']['method'],**r)
             for w in records for r in w['log']]
 
 
-def collect(agent,pred,static,loaders,part,out,bank,methods,seed,limit=None):
+_RX_W: dict = {}
+_METHOD_PRIORITY = {'E': 0, 'F': 1, 'B': 2, 'A': 3}
+
+
+def _rx_worker_init(init_cfg: dict) -> None:
+    os.environ['OPENBLAS_NUM_THREADS'] = '1'
+    os.environ['OMP_NUM_THREADS'] = '1'
+    os.environ['MKL_NUM_THREADS'] = '1'
+    suppress_noisy_warnings()
+    torch.set_num_threads(1)
+
+    static = StaticParams(verbose=False).load()
+    loaders, ne, gp, _ = load_inputs()
+    t_loaders = test_loaders() if init_cfg.get('need_test_loaders') else None
+    pred = Predictor(static, ne, mode='pwait', gp_path=gp, log=False) if init_cfg.get('need_pred') else None
+    ckpt = init_cfg.get('checkpoint')
+    agent = load_agent(Path(ckpt)) if ckpt else None
+    bank = None
+    if init_cfg.get('bank_path'):
+        idx = read(Path(init_cfg['bank_path']))
+        bank = Bank(idx['cases'], idx['tau'])
+    elif init_cfg.get('bank_payload') is not None:
+        rows_b, tau_b = init_cfg['bank_payload']
+        bank = Bank(rows_b, tau_b)
+    _RX_W.clear()
+    _RX_W.update(
+        static=static, loaders=loaders, test_loaders=t_loaders,
+        pred=pred, agent=agent, bank=bank, split_map={},
+    )
+
+
+def _rx_get_scenario(part: str, scenario_id: str):
+    split = {'cases': 'train', 'cal': 'val', 'dev': 'val', 'mc': 'test'}[part]
+    by_id = _RX_W['split_map'].get(split)
+    if by_id is None:
+        provider = FileScenarioProvider(BANK).load_bank(BANK, split)
+        by_id = {s.scenario_id: s for s in provider.iter_split(split)}
+        _RX_W['split_map'][split] = by_id
+    return by_id[scenario_id]
+
+
+def _rx_worker_run(task: tuple) -> tuple:
+    task_idx, part, m, scen_id, out_path_str, seed = task
+    if part == 'real':
+        loader, w = load_real_week(config.DATA_PROCESSED_DIR / 'benchmark', scen_id)
+    else:
+        w = _rx_get_scenario(part, scen_id)
+        loaders_obj = _RX_W['test_loaders'] if part == 'mc' else _RX_W['loaders']
+        loader = loaders_obj.for_scenario(w)
+    env = ReactiveEnv(loader, _RX_W['static'], None, predictor=None if m == 'A' else _RX_W['pred'])
+    result = play(env, w, m, _RX_W['agent'], _RX_W['bank'], seed)
+    write_json(Path(out_path_str), result)
+    return task_idx, w.scenario_id, m, result
+
+
+def _make_worker_init_cfg(methods, out, bank, checkpoint, need_test_loaders):
+    need_pred = any(m != 'A' for m in methods)
+    bank_path = None
+    bank_payload = None
+    if bank is not None:
+        bp = out / 'bank.json'
+        if bp.is_file():
+            bank_path = str(bp)
+        else:
+            bank_payload = (bank.rows, bank.tau)
+    return dict(
+        need_test_loaders=bool(need_test_loaders),
+        need_pred=need_pred,
+        checkpoint=str(checkpoint) if (checkpoint is not None and need_pred) else None,
+        bank_path=bank_path,
+        bank_payload=bank_payload,
+    )
+
+
+def collect(agent,pred,static,loaders,part,out,bank,methods,seed,limit=None,*,workers=1,checkpoint=None,pool=None):
+    workers=max(1,int(workers))
     if part=='real':
-        pairs=[load_real_week(config.DATA_PROCESSED_DIR/'benchmark',i) for i in ('I4','I5')]
+        real_ids=('I4','I5')
+        pairs=[load_real_week(config.DATA_PROCESSED_DIR/'benchmark',i) for i in real_ids]
     else:
         weeks=scenarios(part)
         if part=='mc':loaders=test_loaders()
         pairs=[(loaders.for_scenario(w),w) for w in weeks]
-    records=[]
-    for n,(loader,w) in enumerate(pairs[:limit],1):
+        real_ids=None
+
+    sliced=pairs[:limit]
+    total=len(sliced)*len(methods)
+    records_by_idx=[None]*total
+    pending=[]
+    idx=0
+    for pair_i,(loader,w) in enumerate(sliced):
         for m in methods:
             path=out/part/m/(w.scenario_id+'.json')
-            if not path.exists():
+            if path.exists():
+                records_by_idx[idx]=read(path)
+            else:
+                scen_payload=real_ids[pair_i] if part=='real' else w.scenario_id
+                pending.append((idx,pair_i+1,loader,w,m,scen_payload,path))
+            idx+=1
+
+    if not pending:
+        return records_by_idx
+
+    done_cached=total-len(pending)
+    if workers<=1 or len(pending)<=1:
+        pbar=ProgressBar(total,prefix=f'[{part:<5} {methods:<4}]',unit='run')
+        if done_cached:
+            pbar.set(done_cached,suffix='cached')
+        try:
+            for task_idx,n,loader,w,m,_,path in pending:
                 env=ReactiveEnv(loader,static,None,predictor=None if m=='A' else pred)
                 result=play(env,w,m,agent,bank,seed)
                 write_json(path,result)
-                print(part,n,m,w.scenario_id,'U',round(result['stats']['U'],2),
-                      'seconds',round(result['stats']['seconds'],1),flush=True)
-            else:result=read(path)
-            records.append(result)
-    return records
+                records_by_idx[task_idx]=result
+                pbar.update(1,suffix=f"{m} {w.scenario_id} U={result['stats']['U']:.0f} ({result['stats']['seconds']:.1f}s)")
+        finally:
+            pbar.close()
+        return records_by_idx
+
+    # Sort pending tasks so heaviest methods (E -> F -> B -> A) start first for better tail balance.
+    ordered_pending=sorted(pending,key=lambda item:(_METHOD_PRIORITY.get(item[4],9),item[0]))
+    worker_tasks=[(t[0],part,t[4],t[5],str(t[6]),seed) for t in ordered_pending]
+
+    own_pool=pool is None
+    if own_pool:
+        n_proc=min(workers,len(worker_tasks))
+        t_sp=time.perf_counter()
+        print(f"[{time.strftime('%H:%M:%S')}] [ReactivePool] Starting {n_proc} workers for {part} ({len(worker_tasks)} tasks)...",flush=True)
+        init_cfg=_make_worker_init_cfg(methods,out,bank,checkpoint,need_test_loaders=(part=='mc'))
+        pool=ProcessPoolExecutor(max_workers=n_proc,initializer=_rx_worker_init,initargs=(init_cfg,))
+        # Pool initializes lazily on submit; report startup cleanly on first completion.
+        t_ready=t_sp
+    else:
+        t_ready=None
+
+    pbar=ProgressBar(total,prefix=f'[{part:<5} {methods:<4}]',unit='run')
+    if done_cached:
+        pbar.set(done_cached,suffix='cached')
+    try:
+        futs=[pool.submit(_rx_worker_run,wt) for wt in worker_tasks]
+        for fut in as_completed(futs):
+            task_idx,sid,m,result=fut.result()
+            records_by_idx[task_idx]=result
+            pbar.update(1,suffix=f"{m} {sid} U={result['stats']['U']:.0f} ({result['stats']['seconds']:.1f}s)")
+    finally:
+        pbar.close()
+        if own_pool:
+            pool.shutdown(wait=True)
+    return records_by_idx
 
 
 def fit_index(rows,cal):
@@ -205,15 +345,29 @@ def fit_index(rows,cal):
                      features=FEATURES)
 
 
-def prepare(agent,pred,static,loaders,out,seed):
+def prepare(agent,pred,static,loaders,out,seed,*,workers=1,checkpoint=None):
     data={}
-    for part in ('cases','cal'):
-        weeks=collect(agent,pred,static,loaders,part,out,None,'B',seed)
-        data[part]=[dict(group=r['group'],x=r['x'],sig=r['sig'],scenario=w['stats']['scenario'],
-                         decision=r['decision']) for w in weeks for r in w['log'] if r['accepted']]
+    workers=max(1,int(workers))
+    pool=None
+    if workers>1:
+        # Check if any work remains across cases + cal before spawning a shared pool.
+        need_any=any(not (out/part/'B'/(w.scenario_id+'.json')).exists()
+                     for part in ('cases','cal') for w in scenarios(part))
+        if need_any:
+            print(f"[{time.strftime('%H:%M:%S')}] [ReactivePool] Starting {workers} workers for build (cases+cal)...",flush=True)
+            init_cfg=_make_worker_init_cfg('B',out,None,checkpoint,need_test_loaders=False)
+            pool=ProcessPoolExecutor(max_workers=workers,initializer=_rx_worker_init,initargs=(init_cfg,))
+    try:
+        for part in ('cases','cal'):
+            weeks=collect(agent,pred,static,loaders,part,out,None,'B',seed,workers=workers,checkpoint=checkpoint,pool=pool)
+            data[part]=[dict(group=r['group'],x=r['x'],sig=r['sig'],scenario=w['stats']['scenario'],
+                             decision=r['decision']) for w in weeks for r in w['log'] if r['accepted']]
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
     bank,artifact=fit_index(data['cases'],data['cal'])
     write_json(out/'bank.json',artifact)
-    print('Bank',len(bank.rows),'threshold',bank.tau,'eligible',artifact['eligible'])
+    print('Bank',len(bank.rows),'threshold',bank.tau,'eligible',artifact['eligible'],flush=True)
     return bank
 
 
@@ -247,7 +401,9 @@ def main():
     p.add_argument('--methods',choices=['BF','BFE','ABF','ABFE'],default='BFE')
     p.add_argument('--seed',type=int,default=20261215,help='Common lookahead seed')
     p.add_argument('--limit',type=int,help='First development weeks only, for pilot')
+    p.add_argument('--workers',type=int,default=1,help='Parallel CPU workers for week evaluation (bit-exact)')
     args=p.parse_args()
+    workers=max(1,int(args.workers))
     if args.limit is not None and (args.stage!='dev' or not 1<=args.limit<=80):
         p.error('limit is only for development, 1 to 80')
     if args.stage not in ('smoke','baseline') and not args.checkpoint:
@@ -283,14 +439,15 @@ def main():
     if mode=='trained':
         if args.stage=='build':
             if lock.exists():raise ValueError('Already frozen')
-            prepare(agent,pred,static,loaders,out,args.seed)
+            prepare(agent,pred,static,loaders,out,args.seed,workers=workers,checkpoint=checkpoint)
             return
         index=read(out/'bank.json')
         bank=Bank(index['cases'],index['tau'])
         if not np.array_equal(bank.scaler.scale_,index['scale']):raise ValueError('Scaler mismatch')
     if args.stage=='dev':
         if lock.exists():raise ValueError('Already frozen')
-        rows=collect(agent,pred,static,loaders,'dev',out,bank,args.methods,args.seed,args.limit)
+        rows=collect(agent,pred,static,loaders,'dev',out,bank,args.methods,args.seed,args.limit,
+                     workers=workers,checkpoint=checkpoint)
         report(out,'dev',rows)
         return
     methods='A' if mode=='baseline' else args.methods
@@ -302,9 +459,19 @@ def main():
                 real={f.name:digest(f) for f in (config.DATA_PROCESSED_DIR/'benchmark').glob('I[45]_week1_*')})
     if lock.exists() and read(lock)!=frozen: raise ValueError('Frozen configuration differs')
     if not lock.exists():write_json(lock,frozen)
-    for part in ('real','mc'):
-        rows=collect(agent,pred,static,loaders,part,out,bank,methods,args.seed)
-        report(out,part,rows)
+    pool=None
+    if workers>1:
+        print(f"[{time.strftime('%H:%M:%S')}] [ReactivePool] Starting {workers} workers for test (real+mc, methods={methods})...",flush=True)
+        init_cfg=_make_worker_init_cfg(methods,out,bank,checkpoint,need_test_loaders=True)
+        pool=ProcessPoolExecutor(max_workers=workers,initializer=_rx_worker_init,initargs=(init_cfg,))
+    try:
+        for part in ('real','mc'):
+            rows=collect(agent,pred,static,loaders,part,out,bank,methods,args.seed,
+                         workers=workers,checkpoint=checkpoint,pool=pool)
+            report(out,part,rows)
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
 
 def smoke(agent,pred,static,loaders,out):
     """Exercise all branches without consuming any held-out weeks or publishing KPIs."""

@@ -19,13 +19,16 @@ ROOT = Path(__file__).resolve().parents[2]
 INCLUDE_FILES = [
     "FOLDER_STATUS.md",
     "README.md",
+    "requirements.txt",
     "requirements_lock.txt",
     "run_train.py",
     "tools/run/kaggle_run.py",
     "tools/run/precompute_open_train.py",
     "tools/run/verify_speedup.py",
+    "tools/run/verify_reactive_speedup.py",
     "data_raw/StaticParameters.xlsx",
     "models/gp_spot/gp_spot_tau_v9.joblib",
+    "results/plan_v4_fast/open_val.csv",
 ]
 
 INCLUDE_DIRS = [

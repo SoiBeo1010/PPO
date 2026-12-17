@@ -9,6 +9,7 @@ def main():
     p.add_argument("job",choices=["P0","P1","P2","Alt1","Alt2","A"])
     p.add_argument("phase",choices=["train","prepare","train-prepare","test"])
     p.add_argument("--methods",choices=["BF","BFE"],default="BFE")
+    p.add_argument("--workers",type=int,default=1,help="Parallel CPU workers")
     p.add_argument("--resume",action="store_true",help="Only for a previously started training run")
     p.add_argument("--run",action="store_true",help="Default prints commands only")
     a=p.parse_args()
@@ -24,13 +25,14 @@ def main():
         if a.run:subprocess.run(cmd,check=True)
     out=Path('results/ReactiveG12')/a.job
     checkpoint=Path('results/plan_v4')/a.job/'models'/(a.job+'_best_val.pt')
+    w_flags=["--workers",str(a.workers)] if a.workers>1 else []
     if a.job=="A":
-        call('reactive.py','baseline','--out',out)
+        call('reactive.py','baseline','--out',out,*w_flags)
         return
     if a.phase.startswith("train"):
-        call('jobs_v4.py',a.job,'--run',*(['--resume'] if a.resume else []))
+        call('jobs_v4.py',a.job,'--run',*w_flags,*(['--resume'] if a.resume else []))
     def stage(action):
-        call('reactive.py',action,'--out',out,'--checkpoint',checkpoint,'--methods',a.methods)
+        call('reactive.py',action,'--out',out,'--checkpoint',checkpoint,'--methods',a.methods,*w_flags)
     if a.phase.endswith('prepare'):
         stage('build')
         stage('dev')

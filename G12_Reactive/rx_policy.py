@@ -2,6 +2,7 @@
 import math
 from collections import defaultdict
 import numpy as np
+import torch
 from sklearn.neighbors import KDTree
 from sklearn.preprocessing import StandardScaler
 from ot_ppo.env.plan_options import arrival_of, check_plan
@@ -58,6 +59,8 @@ class Bank:
             raise ValueError('Empty reference bank')
         self.scaler=StandardScaler()
         self.z=self.scaler.fit_transform([r['x'] for r in rows])
+        self._mean=np.asarray(self.scaler.mean_,dtype=np.float64)
+        self._scale=np.asarray(self.scaler.scale_,dtype=np.float64)
         by=defaultdict(list)
         for i,row in enumerate(rows):
             by[row['group']].append(i)
@@ -68,7 +71,7 @@ class Bank:
         if group not in self.index:
             return None
         ids,tree=self.index[group]
-        z=self.scaler.transform([record['x']])
+        z=((np.asarray(record['x'],dtype=np.float64)-self._mean)/self._scale).reshape(1,-1)
         dist,_=tree.query(z,k=5)
         # Resolve exact ties by original bank order, even at the fifth neighbor.
         found=tree.query_radius(z,r=dist[0,-1]+1.e-10)[0]
@@ -87,20 +90,31 @@ def rank(scores,ppo):
     return final,dict(q_mean=totals,raw_best=best,wins=int(wins))
 
 
+def _critic_value(agent,obs):
+    agent.critic.eval()
+    with torch.no_grad():
+        t_rows=torch.from_numpy(np.ascontiguousarray(obs['rows'],dtype=np.float32)).to(agent.device).unsqueeze(0)
+        t_rv=torch.from_numpy(np.ascontiguousarray(obs['row_valid'],dtype=np.int8)).to(agent.device).unsqueeze(0)
+        t_disr=torch.from_numpy(np.ascontiguousarray(obs['disruption'],dtype=np.float32)).to(agent.device).unsqueeze(0)
+        return float(agent.denorm(agent.critic(t_rows,t_rv,t_disr)).item())
+
+
 def evaluate_q(e,agent,choices,key):
     scores={i:[] for i in choices}
+    n_choices=len(choices)
     for j in range(4):
         template=future(e,seed_for(key,j))
-        for i in choices:
-            branch=clone(template)
+        for idx_c,i in enumerate(choices):
+            branch=template if idx_c==n_choices-1 else clone(template,for_branch=True)
+            branch._skip_terminal_obs=True
             rejected=branch.n_check_failed
             obs,reward,done,trunc,info=branch.step(i)
             if trunc or branch.n_check_failed!=rejected:
                 raise RuntimeError('Invalid simulated transition')
             if not math.isclose(reward,info['R_act']+info['R_exo'],abs_tol=1e-8):
                 raise ArithmeticError('Reward decomposition mismatch')
-            # PPOAgent.act already applies denorm to V.
-            value=0. if done else agent.act(obs,obs['action_mask'],deterministic=True)[2]
+            # PPOAgent.denorm matches agent.act()[2] bit-for-bit without running the actor.
+            value=0. if done else _critic_value(agent,obs)
             scores[i].append(float(reward+value))
     return scores
 
