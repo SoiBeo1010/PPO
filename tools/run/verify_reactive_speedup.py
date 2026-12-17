@@ -274,16 +274,18 @@ def main():
     ap.add_argument("--workers", type=int, nargs="+", default=[1, 8])
     args = ap.parse_args()
 
+    rec_path = args.record.resolve() if args.record else None
+    ver_path = args.verify.resolve() if args.verify else None
     os.chdir(ROOT)
     ckpt = args.checkpoint.resolve()
     if not ckpt.is_file():
         raise FileNotFoundError(f"Missing checkpoint: {ckpt}")
 
-    if args.record:
-        print(f"Recording unmodified G12_Reactive golden baseline -> {args.record} ...", flush=True)
+    if rec_path:
+        print(f"Recording unmodified G12_Reactive golden baseline -> {rec_path} ...", flush=True)
         res = _run_suite(ckpt, args.seed, workers=1)
-        args.record.parent.mkdir(parents=True, exist_ok=True)
-        args.record.write_text(json.dumps(res, indent=2), encoding="utf-8")
+        rec_path.parent.mkdir(parents=True, exist_ok=True)
+        rec_path.write_text(json.dumps(res, indent=2), encoding="utf-8")
         t = res["timings"]
         print(
             f"Recorded! build={t['build_wall_sec']:.2f}s | dev={t['dev_wall_sec']:.2f}s | "
@@ -293,8 +295,8 @@ def main():
         )
         return
 
-    if args.verify:
-        base = json.loads(args.verify.read_text(encoding="utf-8"))
+    if ver_path:
+        base = json.loads(ver_path.read_text(encoding="utf-8"))
         bt = base["timings"]
         print(
             f"Loaded baseline: build={bt['build_wall_sec']:.2f}s | dev={bt['dev_wall_sec']:.2f}s | "

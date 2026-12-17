@@ -15,7 +15,7 @@ from ot_ppo import config
 from ot_ppo.ppo.v9_run import load_inputs
 from ot_ppo.ppo.agent import PPOAgent
 from ot_ppo.ppo.config_ppo import PPOConfig
-from ot_ppo.ppo.progress import ProgressBar,format_duration,suppress_noisy_warnings
+from ot_ppo.ppo.progress import LiveLogger,ProgressBar,format_duration,suppress_noisy_warnings
 from ot_ppo.inputs.static_params import StaticParams
 from ot_ppo.predict import Predictor
 from ot_ppo.scenario.providers import FileScenarioProvider
@@ -257,8 +257,9 @@ def _make_worker_init_cfg(methods, out, bank, checkpoint, need_test_loaders):
     )
 
 
-def collect(agent,pred,static,loaders,part,out,bank,methods,seed,limit=None,*,workers=1,checkpoint=None,pool=None):
+def collect(agent,pred,static,loaders,part,out,bank,methods,seed,limit=None,*,workers=1,checkpoint=None,pool=None,live=None):
     workers=max(1,int(workers))
+    t_part0=time.perf_counter()
     if part=='real':
         real_ids=('I4','I5')
         pairs=[load_real_week(config.DATA_PROCESSED_DIR/'benchmark',i) for i in real_ids]
@@ -272,34 +273,88 @@ def collect(agent,pred,static,loaders,part,out,bank,methods,seed,limit=None,*,wo
     total=len(sliced)*len(methods)
     records_by_idx=[None]*total
     pending=[]
+    method_done={m:0 for m in methods}
     idx=0
     for pair_i,(loader,w) in enumerate(sliced):
         for m in methods:
             path=out/part/m/(w.scenario_id+'.json')
             if path.exists():
                 records_by_idx[idx]=read(path)
+                method_done[m]+=1
             else:
                 scen_payload=real_ids[pair_i] if part=='real' else w.scenario_id
                 pending.append((idx,pair_i+1,loader,w,m,scen_payload,path))
             idx+=1
 
+    done_cached=total-len(pending)
+    if live is not None:
+        live.emit(f"[{part}] Starting {len(pending)} pending / {total} total runs ({done_cached} cached, methods={methods}, workers={workers})")
+        live.status({
+            'state':'RUNNING','part':part,'methods':methods,
+            'done':done_cached,'total':total,'cached':done_cached,
+            'pct_done':round(100.0*done_cached/max(1,total),2),
+            'method_done':dict(method_done),'elapsed_sec':0.0,'eta_sec':None,'eta_human':'--',
+        })
+
     if not pending:
+        if live is not None:
+            live.emit(f"[{part}] All {total} runs already cached (0.0s)")
         return records_by_idx
 
-    done_cached=total-len(pending)
+    done_count=done_cached
+    newly_done=0
+    next_log_pct=10
+    while next_log_pct<=int(100*done_cached/max(1,total)):
+        next_log_pct+=10
+
+    def _on_done(sid,m,result,t_work0):
+        nonlocal done_count,newly_done,next_log_pct
+        done_count+=1
+        newly_done+=1
+        method_done[m]=method_done.get(m,0)+1
+        work_sec=time.perf_counter()-t_work0
+        rem=total-done_count
+        eta_sec=(rem*work_sec/newly_done) if newly_done>0 else None
+        pct=100.0*done_count/max(1,total)
+        u_val=float(result['stats']['U'])
+        sec_val=float(result['stats']['seconds'])
+        if live is not None:
+            live.status({
+                'state':'RUNNING','part':part,'methods':methods,
+                'done':done_count,'total':total,'cached':done_cached,
+                'pct_done':round(pct,2),'method_done':dict(method_done),
+                'last_scenario':sid,'last_method':m,
+                'last_u':round(u_val,2),'last_sec':round(sec_val,2),
+                'elapsed_sec':round(time.perf_counter()-t_part0,1),
+                'eta_sec':round(eta_sec,1) if eta_sec is not None else None,
+                'eta_human':format_duration(eta_sec),
+            },min_interval_sec=0.0 if done_count>=total else 1.0)
+            if pct>=next_log_pct or done_count>=total:
+                while next_log_pct<=pct:
+                    next_log_pct+=10
+                live.emit(
+                    f"[{part}] {done_count}/{total} ({pct:5.1f}%) | elapsed={format_duration(time.perf_counter()-t_part0)} "
+                    f"| ETA={format_duration(eta_sec)} | last={m} {sid} U={u_val:.1f} ({sec_val:.1f}s)",
+                    also_stdout=False,
+                )
+
     if workers<=1 or len(pending)<=1:
         pbar=ProgressBar(total,prefix=f'[{part:<5} {methods:<4}]',unit='run')
         if done_cached:
             pbar.set(done_cached,suffix='cached')
+        t_work0=time.perf_counter()
         try:
             for task_idx,n,loader,w,m,_,path in pending:
                 env=ReactiveEnv(loader,static,None,predictor=None if m=='A' else pred)
                 result=play(env,w,m,agent,bank,seed)
                 write_json(path,result)
                 records_by_idx[task_idx]=result
+                _on_done(w.scenario_id,m,result,t_work0)
                 pbar.update(1,suffix=f"{m} {w.scenario_id} U={result['stats']['U']:.0f} ({result['stats']['seconds']:.1f}s)")
         finally:
             pbar.close()
+        if live is not None:
+            live.emit(f"[{part}] Finished {total}/{total} runs in {format_duration(time.perf_counter()-t_part0)}")
         return records_by_idx
 
     # Sort pending tasks so heaviest methods (E -> F -> B -> A) start first for better tail balance.
@@ -309,28 +364,31 @@ def collect(agent,pred,static,loaders,part,out,bank,methods,seed,limit=None,*,wo
     own_pool=pool is None
     if own_pool:
         n_proc=min(workers,len(worker_tasks))
-        t_sp=time.perf_counter()
-        print(f"[{time.strftime('%H:%M:%S')}] [ReactivePool] Starting {n_proc} workers for {part} ({len(worker_tasks)} tasks)...",flush=True)
+        msg=f"[ReactivePool] Starting {n_proc} workers for {part} ({len(worker_tasks)} tasks)..."
+        if live is not None:
+            live.emit(msg)
+        else:
+            print(f"[{time.strftime('%H:%M:%S')}] {msg}",flush=True)
         init_cfg=_make_worker_init_cfg(methods,out,bank,checkpoint,need_test_loaders=(part=='mc'))
         pool=ProcessPoolExecutor(max_workers=n_proc,initializer=_rx_worker_init,initargs=(init_cfg,))
-        # Pool initializes lazily on submit; report startup cleanly on first completion.
-        t_ready=t_sp
-    else:
-        t_ready=None
 
     pbar=ProgressBar(total,prefix=f'[{part:<5} {methods:<4}]',unit='run')
     if done_cached:
         pbar.set(done_cached,suffix='cached')
+    t_work0=time.perf_counter()
     try:
         futs=[pool.submit(_rx_worker_run,wt) for wt in worker_tasks]
         for fut in as_completed(futs):
             task_idx,sid,m,result=fut.result()
             records_by_idx[task_idx]=result
+            _on_done(sid,m,result,t_work0)
             pbar.update(1,suffix=f"{m} {sid} U={result['stats']['U']:.0f} ({result['stats']['seconds']:.1f}s)")
     finally:
         pbar.close()
         if own_pool:
             pool.shutdown(wait=True)
+    if live is not None:
+        live.emit(f"[{part}] Finished {total}/{total} runs in {format_duration(time.perf_counter()-t_part0)}")
     return records_by_idx
 
 
@@ -345,7 +403,7 @@ def fit_index(rows,cal):
                      features=FEATURES)
 
 
-def prepare(agent,pred,static,loaders,out,seed,*,workers=1,checkpoint=None):
+def prepare(agent,pred,static,loaders,out,seed,*,workers=1,checkpoint=None,live=None):
     data={}
     workers=max(1,int(workers))
     pool=None
@@ -354,12 +412,16 @@ def prepare(agent,pred,static,loaders,out,seed,*,workers=1,checkpoint=None):
         need_any=any(not (out/part/'B'/(w.scenario_id+'.json')).exists()
                      for part in ('cases','cal') for w in scenarios(part))
         if need_any:
-            print(f"[{time.strftime('%H:%M:%S')}] [ReactivePool] Starting {workers} workers for build (cases+cal)...",flush=True)
+            msg=f"[ReactivePool] Starting {workers} workers for build (cases+cal)..."
+            if live is not None:
+                live.emit(msg)
+            else:
+                print(f"[{time.strftime('%H:%M:%S')}] {msg}",flush=True)
             init_cfg=_make_worker_init_cfg('B',out,None,checkpoint,need_test_loaders=False)
             pool=ProcessPoolExecutor(max_workers=workers,initializer=_rx_worker_init,initargs=(init_cfg,))
     try:
         for part in ('cases','cal'):
-            weeks=collect(agent,pred,static,loaders,part,out,None,'B',seed,workers=workers,checkpoint=checkpoint,pool=pool)
+            weeks=collect(agent,pred,static,loaders,part,out,None,'B',seed,workers=workers,checkpoint=checkpoint,pool=pool,live=live)
             data[part]=[dict(group=r['group'],x=r['x'],sig=r['sig'],scenario=w['stats']['scenario'],
                              decision=r['decision']) for w in weeks for r in w['log'] if r['accepted']]
     finally:
@@ -367,11 +429,15 @@ def prepare(agent,pred,static,loaders,out,seed,*,workers=1,checkpoint=None):
             pool.shutdown(wait=True)
     bank,artifact=fit_index(data['cases'],data['cal'])
     write_json(out/'bank.json',artifact)
-    print('Bank',len(bank.rows),'threshold',bank.tau,'eligible',artifact['eligible'],flush=True)
+    summary_msg=f"Bank {len(bank.rows)} cases | threshold tau={bank.tau:.6f} | eligible={artifact['eligible']}/{artifact['cal_total']}"
+    if live is not None:
+        live.emit(summary_msg)
+    else:
+        print('Bank',len(bank.rows),'threshold',bank.tau,'eligible',artifact['eligible'],flush=True)
     return bank
 
 
-def report(out,part,records):
+def report(out,part,records,live=None):
     stats=[r['stats'] for r in records]
     write_table(out/part/'weeks.csv',stats)
     flat=[]
@@ -390,7 +456,15 @@ def report(out,part,records):
         metrics.append(dict(method=m,weeks=len(group),mean_U=float(np.mean([s['U'] for s in group])),
                       **summarize([r for w in records if w['stats']['method']==m for r in w['log']])))
     write_table(out/part/'summary.csv',metrics)
-    print(part,[(s['method'],round(s['mean_U'],3)) for s in metrics],flush=True)
+    parts_str=', '.join(
+        f"{s['method']}: U={s['mean_U']:.1f} (no_match={s['no_match_n']}/{s['gate_calls']}, chg={s['changed_n']})"
+        if s['gate_calls'] else f"{s['method']}: U={s['mean_U']:.1f}"
+        for s in metrics
+    )
+    if live is not None:
+        live.emit(f"[{part} SUMMARY] {parts_str} | saved {out / part / 'summary.csv'}")
+    else:
+        print(part,[(s['method'],round(s['mean_U'],3)) for s in metrics],flush=True)
 
 
 def main():
@@ -423,55 +497,81 @@ def main():
         if read(runfile)!=meta:raise ValueError('Different run, checkpoint, inputs or code. Use a new --out.')
     elif any(out.iterdir()):raise ValueError('Non-empty directory without metadata')
     else:write_json(runfile,meta)
-    bank=None
-    pred=agent=None
-    if mode!='baseline':
-        pred=Predictor(static,ne,mode='pwait',gp_path=gp,log=False)
-        if pred.row_extra!=3:raise ValueError('Requires row-plan features')
-        if checkpoint:agent=load_agent(checkpoint)
-        else:
-            torch.manual_seed(0)
-            agent=PPOAgent(F_PLAN+3,202,PPOConfig(),n_strategies=1)
-    if mode=='smoke':
-        smoke(agent,pred,static,loaders,out)
-        return
-    lock=out/'frozen.json'
-    if mode=='trained':
-        if args.stage=='build':
-            if lock.exists():raise ValueError('Already frozen')
-            prepare(agent,pred,static,loaders,out,args.seed,workers=workers,checkpoint=checkpoint)
-            return
-        index=read(out/'bank.json')
-        bank=Bank(index['cases'],index['tau'])
-        if not np.array_equal(bank.scaler.scale_,index['scale']):raise ValueError('Scaler mismatch')
-    if args.stage=='dev':
-        if lock.exists():raise ValueError('Already frozen')
-        rows=collect(agent,pred,static,loaders,'dev',out,bank,args.methods,args.seed,args.limit,
-                     workers=workers,checkpoint=checkpoint)
-        report(out,'dev',rows)
-        return
-    methods='A' if mode=='baseline' else args.methods
-    if mode=='trained':
-        for m in methods:
-            if m!='A' and len(list((out/'dev'/m).glob('*.json')))!=80:
-                raise ValueError('Complete dev before test: '+m)
-    frozen=dict(methods=methods,bank=digest(out/'bank.json') if bank else None,
-                real={f.name:digest(f) for f in (config.DATA_PROCESSED_DIR/'benchmark').glob('I[45]_week1_*')})
-    if lock.exists() and read(lock)!=frozen: raise ValueError('Frozen configuration differs')
-    if not lock.exists():write_json(lock,frozen)
-    pool=None
-    if workers>1:
-        print(f"[{time.strftime('%H:%M:%S')}] [ReactivePool] Starting {workers} workers for test (real+mc, methods={methods})...",flush=True)
-        init_cfg=_make_worker_init_cfg(methods,out,bank,checkpoint,need_test_loaders=True)
-        pool=ProcessPoolExecutor(max_workers=workers,initializer=_rx_worker_init,initargs=(init_cfg,))
+
+    t_stage0=time.perf_counter()
+    methods_eff='A' if mode=='baseline' else args.methods
+    live=LiveLogger(out,meta=dict(
+        stage=args.stage,mode=mode,methods=methods_eff,workers=workers,
+        seed=args.seed,checkpoint=str(checkpoint) if checkpoint else None,out_dir=str(out),
+    ))
+    live.emit(
+        f"=== G12_REACTIVE START: stage={args.stage} | methods={methods_eff} | workers={workers} | out={out} ==="
+    )
+    live.emit(f"Logs: progress={live.log_path} | status={live.status_path}")
+    live.status({'state':'INITIALIZING','part':args.stage,'done':0,'total':0,'pct_done':0.0,'elapsed_sec':0.0})
+
     try:
-        for part in ('real','mc'):
-            rows=collect(agent,pred,static,loaders,part,out,bank,methods,args.seed,
-                         workers=workers,checkpoint=checkpoint,pool=pool)
-            report(out,part,rows)
-    finally:
-        if pool is not None:
-            pool.shutdown(wait=True)
+        bank=None
+        pred=agent=None
+        if mode!='baseline':
+            pred=Predictor(static,ne,mode='pwait',gp_path=gp,log=False)
+            if pred.row_extra!=3:raise ValueError('Requires row-plan features')
+            if checkpoint:agent=load_agent(checkpoint)
+            else:
+                torch.manual_seed(0)
+                agent=PPOAgent(F_PLAN+3,202,PPOConfig(),n_strategies=1)
+        if mode=='smoke':
+            smoke(agent,pred,static,loaders,out)
+            live.emit(f"=== G12_REACTIVE DONE: stage=smoke | total={format_duration(time.perf_counter()-t_stage0)} ===")
+            live.status({'state':'DONE','part':'smoke','pct_done':100.0,'elapsed_sec':round(time.perf_counter()-t_stage0,1)})
+            return
+        lock=out/'frozen.json'
+        if mode=='trained':
+            if args.stage=='build':
+                if lock.exists():raise ValueError('Already frozen')
+                prepare(agent,pred,static,loaders,out,args.seed,workers=workers,checkpoint=checkpoint,live=live)
+                live.emit(f"=== G12_REACTIVE DONE: stage=build | total={format_duration(time.perf_counter()-t_stage0)} ===")
+                live.status({'state':'DONE','part':'build','pct_done':100.0,'elapsed_sec':round(time.perf_counter()-t_stage0,1)})
+                return
+            index=read(out/'bank.json')
+            bank=Bank(index['cases'],index['tau'])
+            if not np.array_equal(bank.scaler.scale_,index['scale']):raise ValueError('Scaler mismatch')
+        if args.stage=='dev':
+            if lock.exists():raise ValueError('Already frozen')
+            rows=collect(agent,pred,static,loaders,'dev',out,bank,args.methods,args.seed,args.limit,
+                         workers=workers,checkpoint=checkpoint,live=live)
+            report(out,'dev',rows,live=live)
+            live.emit(f"=== G12_REACTIVE DONE: stage=dev | total={format_duration(time.perf_counter()-t_stage0)} ===")
+            live.status({'state':'DONE','part':'dev','pct_done':100.0,'elapsed_sec':round(time.perf_counter()-t_stage0,1)})
+            return
+        methods='A' if mode=='baseline' else args.methods
+        if mode=='trained':
+            for m in methods:
+                if m!='A' and len(list((out/'dev'/m).glob('*.json')))!=80:
+                    raise ValueError('Complete dev before test: '+m)
+        frozen=dict(methods=methods,bank=digest(out/'bank.json') if bank else None,
+                    real={f.name:digest(f) for f in (config.DATA_PROCESSED_DIR/'benchmark').glob('I[45]_week1_*')})
+        if lock.exists() and read(lock)!=frozen: raise ValueError('Frozen configuration differs')
+        if not lock.exists():write_json(lock,frozen)
+        pool=None
+        if workers>1:
+            live.emit(f"[ReactivePool] Starting {workers} workers for {args.stage} (real+mc, methods={methods})...")
+            init_cfg=_make_worker_init_cfg(methods,out,bank,checkpoint,need_test_loaders=True)
+            pool=ProcessPoolExecutor(max_workers=workers,initializer=_rx_worker_init,initargs=(init_cfg,))
+        try:
+            for part in ('real','mc'):
+                rows=collect(agent,pred,static,loaders,part,out,bank,methods,args.seed,
+                             workers=workers,checkpoint=checkpoint,pool=pool,live=live)
+                report(out,part,rows,live=live)
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True)
+        live.emit(f"=== G12_REACTIVE DONE: stage={args.stage} | total={format_duration(time.perf_counter()-t_stage0)} ===")
+        live.status({'state':'DONE','part':args.stage,'pct_done':100.0,'elapsed_sec':round(time.perf_counter()-t_stage0,1)})
+    except Exception as exc:
+        live.emit(f"[ERROR] G12_Reactive aborted at stage={args.stage}: {type(exc).__name__}: {exc}")
+        live.status({'state':'ERROR','error':f"{type(exc).__name__}: {exc}",'elapsed_sec':round(time.perf_counter()-t_stage0,1)})
+        raise
 
 def smoke(agent,pred,static,loaders,out):
     """Exercise all branches without consuming any held-out weeks or publishing KPIs."""
